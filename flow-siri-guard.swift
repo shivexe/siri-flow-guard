@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreAudio
 import CoreGraphics
 import Darwin
 
@@ -33,6 +34,50 @@ private func windows(_ pid: pid_t) -> WindowState {
     return result
 }
 
+private func flowElement(_ pid: pid_t) -> AXUIElement { AXUIElementCreateApplication(pid) }
+
+// Flow runs as an accessory app, where NSRunningApplication hide/unhide and isHidden do not work.
+// The Accessibility hidden attribute does, and it never triggers a reopen of the Hub.
+private func hideFlow(_ pid: pid_t) {
+    _ = AXUIElementSetAttributeValue(flowElement(pid), kAXHiddenAttribute as CFString, kCFBooleanTrue)
+}
+
+private func unhideFlow(_ pid: pid_t) {
+    _ = AXUIElementSetAttributeValue(flowElement(pid), kAXHiddenAttribute as CFString, kCFBooleanFalse)
+}
+
+private func audioProperty<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ fallback: T) -> T {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var value = fallback
+    var size = UInt32(MemoryLayout<T>.size)
+    return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : fallback
+}
+
+// Siri voice mode records through corespeechd and asks for screen context when the user stops speaking,
+// seconds after the click that started it.
+private func isSiriSpeechRecording() -> Bool {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return false }
+    var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return false }
+    return processes.contains { process in
+        guard audioProperty(process, kAudioProcessPropertyIsRunningInput, UInt32(0)) != 0 else { return false }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(audioProperty(process, kAudioProcessPropertyPID, pid_t(0)), &path, UInt32(path.count)) > 0 else { return false }
+        return String(cString: path).hasSuffix("/corespeechd")
+    }
+}
+
+private func isFlowHidden(_ pid: pid_t) -> Bool {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(flowElement(pid), kAXHiddenAttribute as CFString, &value) == .success else { return false }
+    return (value as? Bool) ?? false
+}
+
 private final class PreinputGuard {
     var tap: CFMachPort?
     var tapSource: CFRunLoopSource?
@@ -46,6 +91,9 @@ private final class PreinputGuard {
     var stopping = false
     var pendingRestore: String?
     var restoreAttempts = 0
+    var leaseBegan: TimeInterval = 0
+    var holdingForVoice = false
+    var appObservers: [NSObjectProtocol] = []
     var nextRestore: TimeInterval = 0
     var callbackCount: UInt64 = 0
     var callbackTotalNS: UInt64 = 0
@@ -63,7 +111,7 @@ private final class PreinputGuard {
             log("accessibility=\(ax) screen-recording=\(screen) input-monitoring=\(input)")
             if let app = NSRunningApplication.runningApplications(withBundleIdentifier: flowID).first {
                 let state = windows(app.processIdentifier)
-                log("flow-pid=\(app.processIdentifier) hidden=\(app.isHidden) Hub=\(state.hub) Status=\(state.status)")
+                log("flow-pid=\(app.processIdentifier) hidden=\(isFlowHidden(app.processIdentifier)) Hub=\(state.hub) Status=\(state.status)")
             }
             if let text = try? String(contentsOfFile: lockPath, encoding: .utf8),
                let owner = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -121,7 +169,7 @@ private final class PreinputGuard {
             let now = ProcessInfo.processInfo.systemUptime
             if self.pendingRestore != nil {
                 if now >= self.nextRestore { self.restore(reason: "retry") }
-            } else if now >= self.deadline { self.restore(reason: "timer") }
+            } else if now >= self.deadline && !self.holdForSiriVoice(now) { self.restore(reason: "timer") }
         }
         healthTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -135,6 +183,15 @@ private final class PreinputGuard {
                     try? data.write(to: URL(fileURLWithPath: healthPath), options: [.atomic])
                 }
             }
+        }
+        // Opening Siri (Raycast, Spotlight, Dock) involves no click or Return inside Siri.
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
+            appObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard let self, !self.stopping, app?.bundleIdentifier == siriID else { return }
+                self.prepare(trigger: "siri-open")
+            })
         }
         for number in [SIGINT, SIGTERM, SIGHUP] {
             signal(number, SIG_IGN)
@@ -224,7 +281,7 @@ private final class PreinputGuard {
             return
         }
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: flowID).first,
-              !app.isHidden else { return }
+              !isFlowHidden(app.processIdentifier) else { return }
         let before = windows(app.processIdentifier)
         guard !before.hub, before.status else {
             log("\(trigger) skipped: Hub=\(before.hub) Status=\(before.status)")
@@ -233,10 +290,11 @@ private final class PreinputGuard {
         if mode == "--observe" { log("WOULD-HIDE for \(trigger); Hub closed and Status visible"); return }
         flow = app; leasePID = app.processIdentifier
         restoreAttempts = 0
+        leaseBegan = ProcessInfo.processInfo.systemUptime
         latestTrigger = ProcessInfo.processInfo.systemUptime
         deadline = ProcessInfo.processInfo.systemUptime + 0.5
         let began = ProcessInfo.processInfo.systemUptime
-        _ = app.hide()
+        hideFlow(app.processIdentifier)
         while ProcessInfo.processInfo.systemUptime - began < 0.06 {
             if !windows(app.processIdentifier).status {
                 latestTrigger = ProcessInfo.processInfo.systemUptime
@@ -249,6 +307,15 @@ private final class PreinputGuard {
         restore(reason: "hide-timeout")
     }
 
+    // Keeps Flow hidden while Siri is listening, plus a short grace period, for at most 30 seconds.
+    func holdForSiriVoice(_ now: TimeInterval) -> Bool {
+        guard now - leaseBegan < 30, isSiriSpeechRecording() else { return false }
+        if !holdingForVoice { log("holding hide while Siri listens") }
+        holdingForVoice = true
+        deadline = now + 1.5
+        return true
+    }
+
     func restore(reason: String) {
         guard let pid = leasePID else { return }
         if reason.hasPrefix("before-") {
@@ -259,20 +326,20 @@ private final class PreinputGuard {
             }
         }
         guard let app = flow, !app.isTerminated, app.processIdentifier == pid else {
-            flow = nil; leasePID = nil; pendingRestore = nil; return
+            flow = nil; leasePID = nil; pendingRestore = nil; holdingForVoice = false; return
         }
         if pendingRestore == nil { pendingRestore = reason }
         restoreAttempts += 1
-        _ = app.unhide()
+        unhideFlow(pid)
         let began = ProcessInfo.processInfo.systemUptime
         while ProcessInfo.processInfo.systemUptime - began < 0.06 {
             if windows(pid).status { break }
             Thread.sleep(forTimeInterval: 0.002)
         }
         let after = windows(pid)
-        if after.status || !app.isHidden {
+        if after.status || !isFlowHidden(pid) {
             log("restored reason=\(pendingRestore ?? reason) attempts=\(restoreAttempts) Hub=\(after.hub) Status=\(after.status)")
-            flow = nil; leasePID = nil; pendingRestore = nil
+            flow = nil; leasePID = nil; pendingRestore = nil; holdingForVoice = false
         } else {
             log("restore pending attempt=\(restoreAttempts); no new hides until restored")
             nextRestore = ProcessInfo.processInfo.systemUptime + (restoreAttempts < 5 ? 0.1 : 1.0)
