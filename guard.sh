@@ -42,7 +42,9 @@ with open(sys.argv[1], 'wb') as stream:
     plistlib.dump(data, stream)
 PY
     /usr/bin/xcrun swiftc -O "$GUARD_DIR/flow-siri-guard.swift" -o "$GUARD_BINARY"
-    /usr/bin/codesign --force --sign - "$GUARD_APP"
+    # A stable identity keeps privacy permissions across rebuilds; ad-hoc (-) is the fallback.
+    SIGN_ID=${GUARD_SIGN_IDENTITY:-$(/usr/bin/security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')}
+    /usr/bin/codesign --force --sign "${SIGN_ID:--}" "$GUARD_APP"
     ;;
   run|observe|start|stop|status)
     if [ ! -x "$GUARD_BINARY" ] || [ "$GUARD_DIR/flow-siri-guard.swift" -nt "$GUARD_BINARY" ] || [ "$0" -nt "$GUARD_BINARY" ]; then
