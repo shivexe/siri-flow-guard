@@ -41,7 +41,7 @@ Then run:
 ./guard.sh stop
 ```
 
-If you rebuild or move the app, macOS may ask you to remove and re-add it in those permission lists because a locally built app's code signature changes. The diagnostic log is `guard.log`. Generated files and logs stay local and are excluded from Git.
+The build signs the app with your first Apple Development certificate if you have one (set `GUARD_SIGN_IDENTITY` to choose another), so its permissions survive rebuilds. Without one it falls back to an ad-hoc signature: then, if you rebuild or move the app, macOS may ask you to remove and re-add it in those permission lists because the code signature changes. The diagnostic log is `guard.log`. Generated files and logs stay local and are excluded from Git.
 
 ## Scope
 
